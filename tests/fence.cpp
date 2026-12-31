@@ -38,6 +38,37 @@ template <typename F> void deny(F fn, std::optional<Errc> code = {}) {
   throw std::runtime_error("expected refusal");
 }
 
+// A forked child inherits the descriptor, but cannot exercise the parent's grant.
+// A refusal with any other error would obscure an uncertain ownership transition.
+void check_inherited_store(FencedStore &store, const FenceState &assigned,
+                           std::uint64_t local) {
+  const auto pid = ::fork();
+  expect(pid >= 0);
+  if (!pid) {
+    try {
+      (void)store.grant(assigned, local);
+    } catch (const Error &e) {
+      ::_exit(e.code() == Errc::outcome_unknown ? 0 : 2);
+    }
+    ::_exit(1);
+  }
+  int status{};
+  expect(::waitpid(pid, &status, 0) == pid && WIFEXITED(status) && WEXITSTATUS(status) == 0);
+}
+
+// Test trailing bytes in each file independently before truncating the journal.
+void check_damaged_files(const fs::path &a, const FenceState &finished) {
+  for (auto name : {"data.d02", "grants.d02"}) {
+    const auto path = a / name;
+    auto size = fs::file_size(path);
+    std::ofstream(path, std::ios::binary | std::ios::app).put('x');
+    deny([&] { FencedStore trailing(a, finished); });
+    fs::resize_file(path, size);
+  }
+  fs::resize_file(a / "grants.d02", 1024);
+  deny([&] { FencedStore damaged(a, finished); });
+}
+
 void run() {
   Scratch root;
   const auto a = root.dir / "A", b = root.dir / "B";
@@ -55,19 +86,9 @@ void run() {
     assigned = store.grant(first, remote);
     deny([&] { (void)store.grant(first, local); }, Errc::stale_head);
     deny([&] { FencedStore competitor(a, assigned); }, Errc::busy);
-    const auto pid = ::fork();
-    expect(pid >= 0);
-    if (!pid) {
-      try {
-        (void)store.grant(assigned, local);
-      } catch (const Error &e) {
-        ::_exit(e.code() == Errc::outcome_unknown ? 0 : 2);
-      }
-      ::_exit(1);
-    }
-    int status{};
-    expect(::waitpid(pid, &status, 0) == pid && WIFEXITED(status) && WEXITSTATUS(status) == 0);
+    check_inherited_store(store, assigned, local);
   }
+  // Preserve a valid pre-append copy to distinguish rollback from corruption.
   fs::copy(a, b, fs::copy_options::recursive);
   {
     FencedStore restarted(a, first, remote);
@@ -108,6 +129,8 @@ void run() {
   {
     FencedStore store(a, written, local);
     expect(store.state() == second);
+    // A superseded owner cannot recover an old receipt or submit a fresh write
+    // by guessing the previous, current or next term.
     for (auto term : {1U, 2U, 3U}) {
       deny([&] { (void)store.append(remote, term, first.data, 99, one); }, Errc::stale_head);
       deny([&] { (void)store.append(remote, term, written.data, 100, two); }, Errc::stale_head);
@@ -129,15 +152,7 @@ void run() {
   auto forged = finished;
   forged.owner = local;
   deny([&] { FencedStore wrong(a, forged); }, Errc::stale_head);
-  for (auto name : {"data.d02", "grants.d02"}) {
-    const auto path = a / name;
-    auto size = fs::file_size(path);
-    std::ofstream(path, std::ios::binary | std::ios::app).put('x');
-    deny([&] { FencedStore trailing(a, finished); });
-    fs::resize_file(path, size);
-  }
-  fs::resize_file(a / "grants.d02", 1024);
-  deny([&] { FencedStore damaged(a, finished); });
+  check_damaged_files(a, finished);
   std::cout << "PASS fence checkpoints grants retries process exclusion rollback corruption\n";
 }
 } // namespace
